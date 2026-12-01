@@ -5,7 +5,6 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-
 from agent_sec_cli.observability.session_report import (
     SessionReport,
     _parse_metrics,
