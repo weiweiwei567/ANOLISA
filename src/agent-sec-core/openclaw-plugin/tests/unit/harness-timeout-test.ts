@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -25,6 +25,31 @@ describe("OpenClaw E2E harness", () => {
     });
   });
 
+  it("does not accept an empty or zero PID file as published", async () => {
+    const logsDir = await mkdtemp(join(tmpdir(), "openclaw-harness-pidfile-"));
+    tempDirs.push(logsDir);
+    const childPidFile = join(logsDir, "child.pid");
+
+    // Reproduce the fixture's create-then-write window: the path exists while
+    // the PID is not yet published. Readiness must stay pending, otherwise an
+    // empty value would decode to PID 0 and defeat the stop assertion.
+    writeFileSync(childPidFile, "");
+    let settled = false;
+    const ready = waitForPidFile(childPidFile).then((pid) => {
+      settled = true;
+      return pid;
+    });
+    await new Promise((resolve) => realSetTimeout(resolve, 50));
+    assert.equal(settled, false, "an empty PID file must not be accepted as ready");
+
+    writeFileSync(childPidFile, "0");
+    await new Promise((resolve) => realSetTimeout(resolve, 50));
+    assert.equal(settled, false, "PID 0 must not be accepted as ready");
+
+    writeFileSync(childPidFile, String(process.pid));
+    assert.equal(await ready, process.pid);
+  });
+
   for (const startupDelayMs of [0, 400]) {
     it(
       `kills a timed-out command process group after ${startupDelayMs}ms startup`,
@@ -41,14 +66,18 @@ describe("OpenClaw E2E harness", () => {
           startedProcesses: [],
           startedServers: [],
         });
+        // Publish the child PID with an atomic rename so a reader never observes
+        // a created-but-unwritten file, then keep the descendant alive.
         const parentScript = `
 const { spawn } = require("node:child_process");
-const { writeFileSync } = require("node:fs");
+const { renameSync, writeFileSync } = require("node:fs");
 setTimeout(() => {
 const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 30000)"], {
   stdio: ["ignore", "inherit", "inherit"],
 });
-writeFileSync(process.argv[1], String(child.pid));
+const pidPath = process.argv[1];
+writeFileSync(pidPath + ".tmp", String(child.pid));
+renameSync(pidPath + ".tmp", pidPath);
 setInterval(() => {}, 30000);
 }, ${startupDelayMs});
 `;
@@ -63,10 +92,17 @@ setInterval(() => {}, 30000);
         );
 
         let cleanupDeadline: ReturnType<typeof setTimeout> | undefined;
+        let childPid = 0;
         try {
-          // Child startup uses real time; advance the harness clock only once its
-          // descendant exists so scheduler delays cannot bypass the cleanup check.
-          await waitForPidFile(childPidFile);
+          // Retain a validated positive PID before advancing the harness clock,
+          // so the descendant identity is fixed before the timeout is armed.
+          childPid = await waitForPidFile(childPidFile);
+          assert.ok(
+            Number.isInteger(childPid) && childPid > 0,
+            "captured a positive descendant PID",
+          );
+          assert.notEqual(childPid, process.pid, "published PID is the spawned descendant");
+          process.kill(childPid, 0);
           t.mock.timers.tick(250);
           await Promise.race([
             timedOut,
@@ -78,22 +114,53 @@ setInterval(() => {}, 30000);
           ]);
         } finally {
           realClearTimeout(cleanupDeadline);
-          // Exercise the harness escalation even if readiness or cleanup failed.
-          t.mock.timers.tick(5_250);
-          await timedOut;
-          t.mock.timers.reset();
+          try {
+            // Fire the harness deadline (idempotent if it already fired), then
+            // advance past the nested SIGKILL escalation, which is scheduled
+            // relative to the advanced mock clock.
+            t.mock.timers.tick(250);
+            t.mock.timers.tick(5_000);
+            await Promise.race([
+              timedOut,
+              new Promise<never>((_, reject) => {
+                realSetTimeout(() => {
+                  reject(new Error("harness did not settle after the escalation tick"));
+                }, 3_000);
+              }),
+            ]);
+          } finally {
+            t.mock.timers.reset();
+          }
         }
-        await waitForProcessStop(Number(readFileSync(childPidFile, "utf8")));
+        await waitForProcessStop(childPid);
       },
     );
   }
 });
 
-async function waitForPidFile(pidFilePath: string): Promise<void> {
+async function waitForPidFile(pidFilePath: string): Promise<number> {
   const deadline = performance.now() + 10_000;
-  while (!existsSync(pidFilePath)) {
-    assert.ok(performance.now() < deadline, "command did not publish its child PID");
+  while (true) {
+    const content = readPublishedPid(pidFilePath);
+    if (/^[1-9][0-9]*$/.test(content)) {
+      return Number(content);
+    }
+    assert.ok(
+      performance.now() < deadline,
+      "command did not publish a validated positive child PID",
+    );
     await new Promise((resolve) => realSetTimeout(resolve, 10));
+  }
+}
+
+function readPublishedPid(pidFilePath: string): string {
+  try {
+    return readFileSync(pidFilePath, "utf8").trim();
+  } catch (error: any) {
+    if (error?.code === "ENOENT") {
+      return "";
+    }
+    throw error;
   }
 }
 
